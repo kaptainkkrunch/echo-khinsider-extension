@@ -790,7 +790,9 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                 "tipo" -> PagedData.Single {
                     listOf<Shelf>(platformCategories("tipo", t("tipo"), types))
                 }.toFeedData(buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false))
-                "browse" -> alphabeticalFeed().toFeedData()
+                "browse" -> PagedData.Single {
+    listOf<Shelf>(alphabeticalCategories())
+}.toFeedData(buttons = Feed.Buttons(showSearch = false, showSort = false, showPlayAndShuffle = false))
                 else -> PagedData.Single {
                     listOfNotNull(
                         albumsShelf("latest", t("latest"), "/", 20),
@@ -801,7 +803,21 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             }
         }
     }
-
+    private fun alphabeticalCategories(): Shelf {
+        val letters = ('A'..'Z').map { letter ->
+            Shelf.Category(
+                id = "letter_$letter",
+                title = letter.toString(),
+                feed = letterFeed(letter)
+            )
+        }
+        return Shelf.Lists.Categories(
+            id = "alpha_grid",
+            title = "A – Z",
+            list = letters,
+            type = Shelf.Lists.Type.Grid
+        )
+    }
     // ---------- ALFABETICO (A–Z) ----------
     private fun alphabeticalFeed(): Feed<Shelf> {
         val letters = ('A'..'Z').map { letter ->
