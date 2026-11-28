@@ -397,7 +397,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         val regex = Regex("href=[\"']([^\"']+\\.$ext)[\"']", RegexOption.IGNORE_CASE)
         val html = withRetry {
             runCatching { getText(downloadUrl(pageUrl)) }.getOrElse {
-                val directUrl = "$KHI$pageUrl"
+                val directUrl = if (pageUrl.startsWith("http")) pageUrl else "$KHI$pageUrl"
                 val fallbackHtml = khinsiderGet(directUrl)
                 if (fallbackHtml.isBlank()) throw Exception("Pagina download vuota per $pageUrl")
                 fallbackHtml
