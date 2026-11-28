@@ -35,12 +35,20 @@ import dev.brahmkshatriya.echo.common.models.User
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.SettingList
 import dev.brahmkshatriya.echo.common.settings.Settings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -50,6 +58,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.math.absoluteValue
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -57,15 +67,25 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, AlbumClient, TrackClient, LibraryFeedClient, LoginClient.CustomInput, LikeClient, SaveClient, ShareClient, PlaylistClient, PlaylistEditClient, PlaylistEditPrivacyClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .dispatcher(Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 16 })
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
+    private val fastClient = client.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val metaLock = Mutex()
     private val noRedirectClient = OkHttpClient.Builder()
         .followRedirects(false)
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -73,7 +93,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
     private var setting: Settings? = null
-    private val audioCache = mutableMapOf<String, String>()
+    private val audioCache = ConcurrentHashMap<String, String>()
     private val coverCache = mutableMapOf<String, String>()
     private val coverEnrichLimit = 30
     private val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
@@ -285,12 +305,18 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     }
 
     private suspend fun getJson(url: String): JsonElement {
-        val request = Request.Builder().url(url).build()
-        val response = client.newCall(request).await()
-        if (!response.isSuccessful) throw Exception("HTTP ${response.code}")
-        val body = response.body?.string() ?: throw Exception("Risposta vuota")
+        val body = client.newCall(Request.Builder().url(url).build()).await().use { r ->
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+            r.body?.string() ?: throw Exception("Risposta vuota")
+        }
         return Json.parseToJsonElement(body)
     }
+
+    private suspend fun getTextFast(url: String): String =
+        fastClient.newCall(Request.Builder().url(url).build()).await().use { r ->
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+            r.body?.string() ?: throw Exception("Risposta vuota")
+        }
 
     private suspend fun getText(url: String): String {
         val request = Request.Builder().url(url).build()
@@ -392,22 +418,44 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         Regex("""<[^>]+>""").replace(raw, " ").replace(Regex("""\s+"""), " ").trim()
 
     // ---------- Risoluzione audio ----------
+    private suspend fun <T : Any> raceFirst(vararg tasks: suspend () -> T?): T? {
+        val result = CompletableDeferred<T?>()
+        val jobs = tasks.map { task ->
+            scope.launch {
+                val r = runCatching { task() }.getOrNull()
+                if (r != null) result.complete(r)
+            }
+        }
+        scope.launch { jobs.joinAll(); result.complete(null) }
+        val winner = result.await()
+        jobs.forEach { it.cancel() }
+        return winner
+    }
+
     private suspend fun resolveAudio(pageUrl: String, format: String = "mp3"): String {
         val ext = if (format.equals("flac", true)) "flac" else "mp3"
         val regex = Regex("href=[\"']([^\"']+\\.$ext)[\"']", RegexOption.IGNORE_CASE)
-        val html = withRetry {
-            runCatching { getText(downloadUrl(pageUrl)) }.getOrElse {
-                val directUrl = if (pageUrl.startsWith("http")) pageUrl else "$KHI$pageUrl"
-                val fallbackHtml = khinsiderGet(directUrl)
-                if (fallbackHtml.isBlank()) throw Exception("Pagina download vuota per $pageUrl")
-                fallbackHtml
+        val direct = if (pageUrl.startsWith("http")) pageUrl else "$KHI$pageUrl"
+        val html = raceFirst<String>(
+            { getTextFast(downloadUrl(pageUrl)).takeIf { regex.containsMatchIn(it) } },
+            { khinsiderGet(direct).takeIf { regex.containsMatchIn(it) } },
+        ) ?: throw Exception("Link $ext non trovato nella pagina $pageUrl")
+        val candidates = regex.findAll(html).map { it.groupValues[1] }.toList()
+        val link = candidates.firstOrNull { it.contains("vgmtreasurechest.com") } ?: candidates.first()
+        return if (link.startsWith("http")) link else "https://downloads.khinsider.com$link"
+    }
+
+    private fun prefetch(tracks: List<Track>) {
+        tracks.forEach { track ->
+            val key = track.streamables.firstOrNull()?.id ?: return@forEach
+            if (audioCache.containsKey(key)) return@forEach
+            scope.launch {
+                runCatching {
+                    val isFlac = key.endsWith("#flac")
+                    audioCache[key] = resolveAudio(key.removeSuffix("#flac"), if (isFlac) "flac" else "mp3")
+                }
             }
         }
-        val candidates = regex.findAll(html).map { it.groupValues[1] }.toList()
-        val link = candidates.firstOrNull { it.contains("vgmtreasurechest.com") }
-            ?: candidates.firstOrNull()
-            ?: throw Exception("Link $ext non trovato nella pagina $pageUrl")
-        return if (link.startsWith("http")) link else "https://downloads.khinsider.com$link"
     }
 
     // ---------- Conversione modelli ----------
@@ -587,14 +635,22 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             ?: Regex("""\?page=(\d+)""").findAll(html).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull()
 
     private suspend fun khinsiderGet(url: String, cookie: String? = null): String {
-        val builder = Request.Builder().url(url)
-            .header("User-Agent", UA)
-        if (cookie != null) builder.header("Cookie", cookie)
-        val response = client.newCall(builder.build()).await()
-        if (!response.isSuccessful) {
-            throw Exception("HTTP ${response.code} per $url")
+        if (cookie == null) {
+            htmlCache[url]?.let { (time, text) ->
+                if (System.currentTimeMillis() - time < 300_000) return text
+            }
         }
-        return response.body?.string() ?: ""
+        val builder = Request.Builder().url(url).header("User-Agent", UA)
+        if (cookie != null) builder.header("Cookie", cookie)
+        val body = client.newCall(builder.build()).await().use { r ->
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code} per $url")
+            r.body?.string() ?: ""
+        }
+        if (cookie == null && body.isNotBlank()) {
+            if (htmlCache.size > 40) htmlCache.clear()
+            htmlCache[url] = System.currentTimeMillis() to body
+        }
+        return body
     }
 
     private fun coverFromContext(html: String, matchStart: Int, matchEnd: Int): String? {
@@ -628,21 +684,19 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     private suspend fun enrichWithCovers(albums: List<Album>): List<Album> {
         val missing = albums.filter { it.cover == null }.take(coverEnrichLimit)
         if (missing.isEmpty()) return albums
-        return withContext(Dispatchers.Default) {
+        val enriched = withTimeoutOrNull(2500) {
             coroutineScope {
-                val enriched = missing.chunked(6).flatMap { chunk ->
-                    chunk.map { album ->
-                        async {
-                            coverFromApi(album.id)?.let { url ->
-                                album.copy(cover = imageUrl(url, shelfCoverSize)?.toImageHolder())
-                            } ?: album
-                        }
-                    }.awaitAll()
-                }
-                val byId = enriched.associateBy { it.id }
-                albums.map { byId[it.id] ?: it }
+                missing.map { album ->
+                    async(Dispatchers.IO) {
+                        coverFromApi(album.id)?.let { url ->
+                            album.copy(cover = imageUrl(url, shelfCoverSize)?.toImageHolder())
+                        } ?: album
+                    }
+                }.awaitAll()
             }
-        }
+        } ?: return albums
+        val byId = enriched.associateBy { it.id }
+        return albums.map { byId[it.id] ?: it }
     }
 
     private fun parseAlbumList(html: String, limit: Int = 30, skipFirst: Int = 0): List<Album> {
@@ -775,14 +829,16 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         return Feed(tabs) { tab ->
             when (tab?.id) {
                 "top" -> PagedData.Single {
-                    listOfNotNull(
-                        topShelf("top40", "Top 40", "/top40"),
-                        topShelf("top100", t("top1000"), "/all-time-top-100"),
-                        topShelf("top6m", t("top6m"), "/last-6-months-top-100"),
-                        topShelf("topnew", t("topnew"), "/top-100-newly-added"),
-                        topShelf("viewed", t("viewed"), "/currently-viewed"),
-                        topShelf("favs", t("favs"), "/most-favorites"),
-                    )
+                    coroutineScope {
+                        listOf(
+                            async { topShelf("top40", "Top 40", "/top40") },
+                            async { topShelf("top100", t("top1000"), "/all-time-top-100") },
+                            async { topShelf("top6m", t("top6m"), "/last-6-months-top-100") },
+                            async { topShelf("topnew", t("topnew"), "/top-100-newly-added") },
+                            async { topShelf("viewed", t("viewed"), "/currently-viewed") },
+                            async { topShelf("favs", t("favs"), "/most-favorites") },
+                        ).awaitAll().filterNotNull()
+                    }
                 }.toFeedData()
                 "console" -> PagedData.Single {
                     listOf<Shelf>(platformCategories("console", t("console"), platforms))
@@ -794,11 +850,13 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     listOf<Shelf>(alphabeticalCategories())
 }.toFeedData(buttons = Feed.Buttons(showSearch = false, showSort = false, showPlayAndShuffle = false))
                 else -> PagedData.Single {
-                    listOfNotNull(
-                        albumsShelf("latest", t("latest"), "/", 20),
-                        albumsShelf("topnew", t("topnew"), "/top-100-newly-added", 50),
-                        albumsShelf("viewed", t("viewed"), "/currently-viewed", 50),
-                    )
+                    coroutineScope {
+                        listOf(
+                            async { albumsShelf("latest", t("latest"), "/", 20) },
+                            async { albumsShelf("topnew", t("topnew"), "/top-100-newly-added", 50) },
+                            async { albumsShelf("viewed", t("viewed"), "/currently-viewed", 50) },
+                        ).awaitAll().filterNotNull()
+                    }
                 }.toFeedData()
             }
         }
@@ -1614,11 +1672,14 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     // ---------- Album ----------
     private suspend fun albumMeta(id: String): JsonObject {
         synchronized(albumMetaCache) { albumMetaCache[id]?.let { return it } }
-        val json = runCatching {
-            getJson(apiUrl("/api/album", mapOf("url" to id))).jsonObject
-        }.getOrNull() ?: return buildJsonObject { put("name", "") }
-        synchronized(albumMetaCache) { albumMetaCache[id] = json }
-        return json
+        return metaLock.withLock {
+            synchronized(albumMetaCache) { albumMetaCache[id]?.let { return@withLock it } }
+            val json = runCatching {
+                getJson(apiUrl("/api/album", mapOf("url" to id))).jsonObject
+            }.getOrNull() ?: return@withLock buildJsonObject { put("name", "") }
+            synchronized(albumMetaCache) { albumMetaCache[id] = json }
+            json
+        }
     }
 
     override suspend fun loadAlbum(album: Album): Album {
@@ -1628,7 +1689,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
 
     override suspend fun loadTracks(album: Album): Feed<Track>? {
         val mirror = runCatching { albumMeta(album.id).toTracks(album) }.getOrDefault(emptyList())
-        if (mirror.isNotEmpty()) return mirror.toFeed()
+        if (mirror.isNotEmpty()) { prefetch(mirror.take(2)); return mirror.toFeed() }
         val html = runCatching { khinsiderGet(khiUrl(album.id)) }.getOrDefault("")
         return parseAlbumPageTracks(html, album).toFeed()
     }
