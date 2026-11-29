@@ -1693,7 +1693,9 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     override suspend fun loadAlbum(album: Album): Album {
         recordHistory(album)
         scope.launch { runCatching { khinsiderGet(khiUrl(album.id)) } }
-        val meta = withTimeoutOrNull(1200) { albumMeta(album.id) } ?: return album
+        scope.launch { runCatching { albumMeta(album.id) } }
+        val cached = synchronized(albumMetaCache) { albumMetaCache[album.id] }
+        val meta = cached ?: withTimeoutOrNull(150) { albumMeta(album.id) } ?: return album
         return meta.toAlbumDetails(album)
     }
 
