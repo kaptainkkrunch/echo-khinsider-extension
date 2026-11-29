@@ -1688,10 +1688,12 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     }
 
     override suspend fun loadTracks(album: Album): Feed<Track>? {
-        val mirror = runCatching { albumMeta(album.id).toTracks(album) }.getOrDefault(emptyList())
-        if (mirror.isNotEmpty()) { prefetch(mirror.take(2)); return mirror.toFeed() }
-        val html = runCatching { khinsiderGet(khiUrl(album.id)) }.getOrDefault("")
-        return parseAlbumPageTracks(html, album).toFeed()
+        val tracks = raceFirst<List<Track>>(
+            { albumMeta(album.id).toTracks(album).takeIf { it.isNotEmpty() } },
+            { parseAlbumPageTracks(khinsiderGet(khiUrl(album.id)), album).takeIf { it.isNotEmpty() } },
+        ) ?: emptyList()
+        if (tracks.isNotEmpty()) prefetch(tracks.take(2))
+        return tracks.toFeed()
     }
 
     private fun parseAlbumPageTracks(html: String, album: Album): List<Track> {
@@ -1755,7 +1757,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             if (isFlac) resolveAudio(pageUrl, "mp3") else throw it
         }.also { audioCache[cacheKey] = it }
 
-        val finalUrl = downloadUrl(direct)
+        val finalUrl = direct
         return finalUrl.toServerMedia()
     }
 
