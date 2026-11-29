@@ -86,7 +86,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val metaLock = Mutex()
-    private val DEBUG_SOURCE = true
+    private val DEBUG_SOURCE = false
     init {
         listOf("https://downloads.khinsider.com/", "https://khinsider.squid.wtf/").forEach { u ->
             scope.launch {
@@ -1664,10 +1664,17 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         if (query.isBlank()) {
             return@withContext Feed(listOf()) { latestShelves().toFeedData() }
         }
-        val albums = runCatching {
-            getJson(apiUrl("/api/search", mapOf("q" to query))).jsonObject
-                .get("items")?.jsonArray?.mapNotNull { it.jsonObject.toAlbumItem() }
-        }.getOrNull().orEmpty()
+        val albums = raceFirst<List<Album>>(
+            {
+                getJson(apiUrl("/api/search", mapOf("q" to query))).jsonObject["items"]?.jsonArray
+                    ?.mapNotNull { it.jsonObject.toAlbumItem() }
+                    ?.takeIf { it.isNotEmpty() }
+            },
+            {
+                val html = khinsiderGet("$KHI/search?search=${URLEncoder.encode(query, "UTF-8")}")
+                parseAlbumList(html, 100, 0).takeIf { it.isNotEmpty() }
+            },
+        ) ?: emptyList()
 
         albums.forEach { item -> FuzzyIndex.add(item.id, item.title) }
         val results = if (albums.isNotEmpty()) albums else FuzzyIndex.search(query)
