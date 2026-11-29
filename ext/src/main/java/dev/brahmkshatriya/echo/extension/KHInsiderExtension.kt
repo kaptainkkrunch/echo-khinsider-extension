@@ -189,6 +189,14 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                 listOf("mpeg", "flac"),
                 audioPrefIndex(),
             ),
+            SettingList(
+                "Cover loading",
+                "cover_route",
+                "Direct is faster. If covers show blank, switch to Via mirror.",
+                listOf("Direct (fast)", "Via mirror"),
+                listOf("direct", "proxy"),
+                if (coverDirect) 0 else 1,
+            ),
         )
     }
 
@@ -295,6 +303,9 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         else -> 0
     }
 
+    private val coverDirect: Boolean
+        get() = runCatching { setting?.getString("cover_route") != "proxy" }.getOrDefault(true)
+
     private val preferFlac: Boolean
         get() = runCatching { setting?.getString("audio_pref") == "flac" }.getOrDefault(false)
 
@@ -380,7 +391,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             "full" -> clean
             else -> Regex("""(soundtracks/[^/]+)/""").replace(clean, "$1/thumbs/")
         }
-        return apiUrl("/api/image", mapOf("url" to target))
+        return if (coverDirect && target.startsWith("http")) target else apiUrl("/api/image", mapOf("url" to target))
     }
 
     private fun downloadUrl(target: String): String {
