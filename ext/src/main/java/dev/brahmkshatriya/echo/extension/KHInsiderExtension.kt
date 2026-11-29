@@ -86,6 +86,14 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val htmlCache = ConcurrentHashMap<String, Pair<Long, String>>()
     private val metaLock = Mutex()
+    private val DEBUG_SOURCE = true
+    init {
+        listOf("https://downloads.khinsider.com/", "https://khinsider.squid.wtf/").forEach { u ->
+            scope.launch {
+                runCatching { fastClient.newCall(Request.Builder().url(u).head().build()).execute().close() }
+            }
+        }
+    }
     private val noRedirectClient = OkHttpClient.Builder()
         .followRedirects(false)
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -1684,14 +1692,29 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
 
     override suspend fun loadAlbum(album: Album): Album {
         recordHistory(album)
-        return albumMeta(album.id).toAlbumDetails(album)
+        scope.launch { runCatching { khinsiderGet(khiUrl(album.id)) } }
+        val meta = withTimeoutOrNull(1200) { albumMeta(album.id) } ?: return album
+        return meta.toAlbumDetails(album)
     }
 
     override suspend fun loadTracks(album: Album): Feed<Track>? {
-        val tracks = raceFirst<List<Track>>(
-            { albumMeta(album.id).toTracks(album).takeIf { it.isNotEmpty() } },
-            { parseAlbumPageTracks(khinsiderGet(khiUrl(album.id)), album).takeIf { it.isNotEmpty() } },
-        ) ?: emptyList()
+        val t0 = System.currentTimeMillis()
+        val won = raceFirst<Pair<String, List<Track>>>(
+            { albumMeta(album.id).toTracks(album).takeIf { it.isNotEmpty() }?.let { "mirror" to it } },
+            {
+                val html = khinsiderGet(khiUrl(album.id))
+                val parsed = parseAlbumPageTracks(html, album).ifEmpty { parseAlbumPageTracksLoose(html, album) }
+                parsed.takeIf { it.isNotEmpty() }?.let { "site" to it }
+            },
+        )
+        val ms = System.currentTimeMillis() - t0
+        val src = won?.first ?: "none"
+        var tracks = won?.second ?: emptyList()
+        if (DEBUG_SOURCE && tracks.isNotEmpty()) {
+            tracks = tracks.mapIndexed { i, tr ->
+                if (i == 0) tr.copy(title = "[$src ${ms}ms] ${tr.title}") else tr
+            }
+        }
         if (tracks.isNotEmpty()) prefetch(tracks.take(2))
         return tracks.toFeed()
     }
@@ -1736,6 +1759,32 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             )
         }
         return out
+    }
+
+    private fun parseAlbumPageTracksLoose(html: String, album: Album): List<Track> {
+        val seen = LinkedHashMap<String, Track>()
+        val re = Regex(
+            """<a[^>]+href=["'](?:https?://downloads\.khinsider\.com)?(/game-soundtracks/album/[^"'/]+/[^"']+\.mp3)["'][^>]*>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        for (m in re.findAll(html)) {
+            val href = m.groupValues[1]
+            val title = stripHtml(m.groupValues[2])
+            if (title.isBlank() || seen.containsKey(href)) continue
+            val tail = html.substring(m.range.last + 1, minOf(html.length, m.range.last + 400))
+            val duration = Regex("""(\d+:\d{2})""").find(tail)?.groupValues?.get(1)?.let { parseDuration(it) }
+            seen[href] = Track(
+                id = href,
+                title = title,
+                album = album,
+                cover = album.cover,
+                duration = duration,
+                albumOrderNumber = (seen.size + 1).toLong(),
+                isShareable = true,
+                streamables = listOf(Streamable.server(id = href, quality = 4, title = "MPEG")),
+            )
+        }
+        return seen.values.toList()
     }
 
     override suspend fun loadFeed(album: Album): Feed<Shelf>? = null
