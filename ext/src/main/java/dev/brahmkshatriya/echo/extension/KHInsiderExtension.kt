@@ -42,6 +42,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -65,6 +67,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -101,7 +104,17 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
     private var setting: Settings? = null
-    private val audioCache = ConcurrentHashMap<String, String>()
+    private val audioCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val audioTtlMs = 20 * 60 * 1000L
+    private fun cachedAudio(key: String): String? {
+        val (time, url) = audioCache[key] ?: return null
+        if (System.currentTimeMillis() - time < audioTtlMs) return url
+        audioCache.remove(key)
+        return null
+    }
+    private fun putAudio(key: String, url: String) {
+        audioCache[key] = System.currentTimeMillis() to url
+    }
     private val coverCache = mutableMapOf<String, String>()
     private val coverEnrichLimit = 30
     private val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
@@ -324,18 +337,21 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     }
 
     private suspend fun getJson(url: String): JsonElement {
-        val body = client.newCall(Request.Builder().url(url).build()).await().use { r ->
-            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-            r.body?.string() ?: throw Exception("Risposta vuota")
+        val body = netRetry {
+            client.newCall(Request.Builder().url(url).build()).await().use { r ->
+                if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+                r.body?.string() ?: throw Exception("Risposta vuota")
+            }
         }
         return Json.parseToJsonElement(body)
     }
 
-    private suspend fun getTextFast(url: String): String =
+    private suspend fun getTextFast(url: String): String = netRetry {
         fastClient.newCall(Request.Builder().url(url).build()).await().use { r ->
             if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
             r.body?.string() ?: throw Exception("Risposta vuota")
         }
+    }
 
     private suspend fun getText(url: String): String {
         val request = Request.Builder().url(url).build()
@@ -364,6 +380,23 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         val body = response.body?.string() ?: ""
         response.close()
         return code to body
+    }
+
+    // Retries connection-level failures and throws away pooled sockets that may
+    // have gone dead while the phone was idle (Doze, Wi-Fi/mobile switch, etc.).
+    private suspend fun <T> netRetry(attempts: Int = 3, block: suspend () -> T): T {
+        var last: IOException? = null
+        repeat(attempts) { i ->
+            try {
+                return block()
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                last = e
+                client.connectionPool.evictAll()
+                if (i < attempts - 1) delay(400L * (i + 1))
+            }
+        }
+        throw last ?: IOException("Network error")
     }
 
     private suspend fun <T> withRetry(attempts: Int = 3, block: suspend () -> T): T {
@@ -467,11 +500,11 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     private fun prefetch(tracks: List<Track>) {
         tracks.forEach { track ->
             val key = track.streamables.firstOrNull()?.id ?: return@forEach
-            if (audioCache.containsKey(key)) return@forEach
+            if (cachedAudio(key) != null) return@forEach
             scope.launch {
                 runCatching {
                     val isFlac = key.endsWith("#flac")
-                    audioCache[key] = resolveAudio(key.removeSuffix("#flac"), if (isFlac) "flac" else "mp3")
+                    putAudio(key, resolveAudio(key.removeSuffix("#flac"), if (isFlac) "flac" else "mp3"))
                 }
             }
         }
@@ -661,9 +694,11 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         }
         val builder = Request.Builder().url(url).header("User-Agent", UA)
         if (cookie != null) builder.header("Cookie", cookie)
-        val body = client.newCall(builder.build()).await().use { r ->
-            if (!r.isSuccessful) throw Exception("HTTP ${r.code} per $url")
-            r.body?.string() ?: ""
+        val body = netRetry {
+            client.newCall(builder.build()).await().use { r ->
+                if (!r.isSuccessful) throw Exception("HTTP ${r.code} per $url")
+                r.body?.string() ?: ""
+            }
         }
         if (cookie == null && body.isNotBlank()) {
             if (htmlCache.size > 40) htmlCache.clear()
@@ -695,7 +730,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                 ?: json["imagesThumbs"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
         }.getOrNull()
         synchronized(coverCache) {
-            coverCache[id] = cover ?: ""
+            if (cover != null) coverCache[id] = cover
         }
         return cover
     }
@@ -1820,11 +1855,11 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         val pageUrl = if (isFlac) id.removeSuffix("#flac") else id
         val cacheKey = id
 
-        val direct = audioCache[cacheKey] ?: runCatching {
+        val direct = cachedAudio(cacheKey) ?: runCatching {
             resolveAudio(pageUrl, if (isFlac) "flac" else "mp3")
         }.getOrElse {
             if (isFlac) resolveAudio(pageUrl, "mp3") else throw it
-        }.also { audioCache[cacheKey] = it }
+        }.also { putAudio(cacheKey, it) }
 
         val finalUrl = direct
         return finalUrl.toServerMedia()
