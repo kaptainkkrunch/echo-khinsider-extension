@@ -492,9 +492,22 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             { getTextFast(downloadUrl(pageUrl)).takeIf { regex.containsMatchIn(it) } },
             { khinsiderGet(direct).takeIf { regex.containsMatchIn(it) } },
         ) ?: throw Exception("Link $ext non trovato nella pagina $pageUrl")
-        val candidates = regex.findAll(html).map { it.groupValues[1] }.toList()
-        val link = candidates.firstOrNull { it.contains("vgmtreasurechest.com") } ?: candidates.first()
-        return if (link.startsWith("http")) link else "https://downloads.khinsider.com$link"
+        val candidates = regex.findAll(html).map { it.groupValues[1] }
+            .mapNotNull { normalizeAudioLink(it) }.toList()
+        return candidates.firstOrNull { it.contains("vgmtreasurechest.com") }
+            ?: candidates.firstOrNull()
+            ?: throw Exception("Link $ext non trovato nella pagina $pageUrl")
+    }
+
+    // Turns whatever the page/mirror gave us into one clean absolute URL.
+    // Repairs "https://downloads.khinsider.comhttps://real.host/..." (a URL glued onto
+    // the site host, which Android reports as "Unable to resolve host ...comhttps"),
+    // resolves relative and protocol-relative links, and rejects anything without a real host.
+    private fun normalizeAudioLink(raw: String): String? {
+        var s = raw.trim().replace("&amp;", "&")
+        Regex("^https?://[^/?#]*?(https?://.*)$").find(s)?.let { s = it.groupValues[1] }
+        val url = KHI.toHttpUrl().resolve(s) ?: return null
+        return if (url.host.contains('.')) url.toString() else null
     }
 
     private fun prefetch(tracks: List<Track>) {
@@ -1698,7 +1711,9 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
 
     // ---------- Ricerca ----------
     private suspend fun latestShelves(): List<Shelf> {
-        val json = getJson(apiUrl("/api/latest-home"))
+        // The mirror can reject or time out; never let that surface as a raw error.
+        val json = runCatching { getJson(apiUrl("/api/latest-home")) }.getOrNull()
+            ?: return emptyList()
         val albums = runCatching {
             json.jsonArray.mapNotNull { it.jsonObject.toAlbumItem() }
         }.getOrDefault(emptyList())
